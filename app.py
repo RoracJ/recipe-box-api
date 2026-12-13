@@ -2,7 +2,7 @@ import sqlite3
 from pathlib import Path
 
 from flask import Flask, g, jsonify, request
-from werkzeug.security import generate_password_hash
+from werkzeug.security import check_password_hash, generate_password_hash
 
 BASE_DIR = Path(__file__).resolve().parent
 DATABASE = BASE_DIR / "recipes.db"
@@ -63,6 +63,42 @@ def register():
         return jsonify(error="That username or email is already registered."), 409
 
     return jsonify(id=cursor.lastrowid, username=username, email=email), 201
+
+
+# Used when the username doesn't exist, so a failed login takes the same time
+# either way and doesn't reveal which usernames are registered.
+DUMMY_HASH = generate_password_hash("not-a-real-password", method="pbkdf2:sha256")
+
+
+@app.post("/login")
+def login():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(error="Send a JSON body with username and password."), 400
+
+    username = data.get("username")
+    password = data.get("password")
+
+    if not all(isinstance(v, str) for v in (username, password)):
+        return jsonify(error="username and password are required strings."), 400
+
+    username = username.strip()
+
+    # Case-insensitive match: users.username is declared COLLATE NOCASE in schema.sql,
+    # so this = comparison uses that collation.
+    db = get_db()
+    user = db.execute(
+        "SELECT id, username, email, password_hash FROM users WHERE username = ?",
+        (username,),
+    ).fetchone()
+
+    stored_hash = user["password_hash"] if user else DUMMY_HASH
+    password_ok = check_password_hash(stored_hash, password)
+
+    if user is None or not password_ok:
+        return jsonify(error="Invalid username or password."), 401
+
+    return jsonify(id=user["id"], username=user["username"], email=user["email"]), 200
 
 
 if __name__ == "__main__":
