@@ -76,6 +76,26 @@ def get_recipe(recipe_id):
 
 @app.post("/recipes")
 def create_recipe():
+    # Require a Bearer token in the Authorization header.
+    auth_header = request.headers.get("Authorization", "")
+    scheme, _, token = auth_header.partition(" ")
+    token = token.strip()
+    if scheme.lower() != "bearer" or not token:
+        return (
+            jsonify(error="Missing or malformed Authorization header. Use: Bearer <token>"),
+            401,
+            {"WWW-Authenticate": "Bearer"},
+        )
+
+    # Verify the token before trusting any claim in it.
+    # algorithms= is a fixed allow-list, so a token can't pick its own (e.g. "none").
+    try:
+        claims = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+    except jwt.InvalidTokenError:
+        return jsonify(error="Invalid token"), 401, {"WWW-Authenticate": "Bearer"}
+
+    authenticated_user = claims["sub"]
+
     data = request.get_json(silent=True)
     if not data or not data.get("title") or not data.get("ingredients"):
         return jsonify({"error": "title and ingredients are required"}), 400
@@ -97,7 +117,11 @@ def create_recipe():
     row = db.execute(
         "SELECT * FROM recipes WHERE id = ?", (cur.lastrowid,)
     ).fetchone()
-    return jsonify(recipe_to_dict(row)), 201
+    result = recipe_to_dict(row)
+    # TEMPORARY (testing only): show which verified user made this request.
+    # Not stored yet - the recipes table has no owner column.
+    result["created_by"] = authenticated_user
+    return jsonify(result), 201
 
 
 @app.patch("/recipes/<int:recipe_id>")
