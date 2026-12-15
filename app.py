@@ -5,12 +5,25 @@ and it trusts everyone. There is no authentication and no authorization yet.
 That is the point: you will add both, lesson by lesson, in Units 2 and 3.
 """
 
+import os
 import sqlite3
+from datetime import datetime, timedelta, timezone
 
+import jwt
+from dotenv import load_dotenv
 from flask import Flask, g, jsonify, request
 from werkzeug.security import check_password_hash, generate_password_hash
 
 DATABASE = "recipes.db"
+
+# Read JWT_SECRET from .env (kept out of Git). Fail at startup if it's missing,
+# rather than signing tokens with an empty or default key.
+load_dotenv()
+JWT_SECRET = os.environ.get("JWT_SECRET")
+if not JWT_SECRET:
+    raise RuntimeError("JWT_SECRET is not set. Add it to .env before starting the app.")
+JWT_ALGORITHM = "HS256"
+JWT_LIFETIME = timedelta(hours=1)
 
 app = Flask(__name__)
 
@@ -202,7 +215,22 @@ def login():
     if user is None or not password_ok:
         return jsonify(error="Invalid username or password."), 401
 
-    return jsonify(id=user["id"], username=user["username"], email=user["email"]), 200
+    # Only reached after the password check succeeds.
+    now = datetime.now(timezone.utc)
+    token = jwt.encode(
+        {"sub": str(user["id"]), "iat": now, "exp": now + JWT_LIFETIME},
+        JWT_SECRET,
+        algorithm=JWT_ALGORITHM,
+    )
+
+    return jsonify(
+        id=user["id"],
+        username=user["username"],
+        email=user["email"],
+        access_token=token,
+        token_type="Bearer",
+        expires_in=int(JWT_LIFETIME.total_seconds()),
+    ), 200
 
 
 if __name__ == "__main__":
