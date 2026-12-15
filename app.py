@@ -91,6 +91,13 @@ def create_recipe():
     # algorithms= is a fixed allow-list, so a token can't pick its own (e.g. "none").
     try:
         claims = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+    except jwt.ExpiredSignatureError:
+        # Must come first: ExpiredSignatureError is a subclass of InvalidTokenError.
+        return (
+            jsonify(error="Token expired; please authenticate again."),
+            401,
+            {"WWW-Authenticate": "Bearer"},
+        )
     except jwt.InvalidTokenError:
         return jsonify(error="Invalid token"), 401, {"WWW-Authenticate": "Bearer"}
 
