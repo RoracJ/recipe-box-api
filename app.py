@@ -59,16 +59,16 @@ def hello():
 
 
 def optional_user():
-    """Reads allow anonymous callers: no header means (None, None).
+    """Reads allow anonymous callers: no header means (None, None, None).
     A header that is present must still be a valid token."""
     if not request.headers.get("Authorization"):
-        return None, None
+        return None, None, None
     return authenticate()
 
 
 @app.get("/recipes")
 def list_recipes():
-    user_id, error = optional_user()
+    user_id, _role, error = optional_user()
     if error:
         return error
     # Public recipes for everyone, plus the caller's own private ones.
@@ -81,7 +81,7 @@ def list_recipes():
 
 @app.get("/recipes/<int:recipe_id>")
 def get_recipe(recipe_id):
-    user_id, error = optional_user()
+    user_id, _role, error = optional_user()
     if error:
         return error
     row = get_db().execute(
@@ -152,12 +152,16 @@ def create_recipe():
 
 
 def authenticate():
-    """Verify the Bearer token. Returns (user_id, None) or (None, error_response)."""
+    """Verify the Bearer token.
+
+    Returns (user_id, role, None) on success, where both values come from the
+    verified claims, or (None, None, error_response) on failure.
+    """
     auth_header = request.headers.get("Authorization", "")
     scheme, _, token = auth_header.partition(" ")
     token = token.strip()
     if scheme.lower() != "bearer" or not token:
-        return None, (
+        return None, None, (
             jsonify(error="Missing or malformed Authorization header. Use: Bearer <token>"),
             401,
             {"WWW-Authenticate": "Bearer"},
@@ -165,23 +169,38 @@ def authenticate():
     try:
         claims = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
     except jwt.ExpiredSignatureError:
-        return None, (
+        return None, None, (
             jsonify(error="Token expired; please authenticate again."),
             401,
             {"WWW-Authenticate": "Bearer"},
         )
     except jwt.InvalidTokenError:
-        return None, (jsonify(error="Invalid token"), 401, {"WWW-Authenticate": "Bearer"})
-    return int(claims["sub"]), None
+        return None, None, (jsonify(error="Invalid token"), 401, {"WWW-Authenticate": "Bearer"})
+
+    role = claims.get("role")
+    if not isinstance(role, str):
+        # e.g. a token issued before roles existed: don't guess a role.
+        return None, None, (jsonify(error="Invalid token"), 401, {"WWW-Authenticate": "Bearer"})
+    try:
+        user_id = int(claims["sub"])
+    except (KeyError, TypeError, ValueError):
+        # Signed but unusable subject (missing or non-numeric): treat as invalid.
+        return None, None, (jsonify(error="Invalid token"), 401, {"WWW-Authenticate": "Bearer"})
+    return user_id, role, None
 
 
-def check_recipe_owner(recipe_id, user_id):
-    """Return None if user_id owns the recipe, else a 404/403 error response."""
+def check_recipe_owner(recipe_id, user_id, role):
+    """Return None if the caller may change the recipe, else a 404/403 response.
+
+    Admins may change any recipe; everyone else must own it.
+    """
     row = get_db().execute(
         "SELECT owner_id FROM recipes WHERE id = ?", (recipe_id,)
     ).fetchone()
     if row is None:
         return jsonify({"error": "recipe not found"}), 404
+    if role == "admin":
+        return None
     if row["owner_id"] != user_id:
         return jsonify({"error": "you can only change your own recipes"}), 403
     return None
@@ -189,10 +208,10 @@ def check_recipe_owner(recipe_id, user_id):
 
 @app.patch("/recipes/<int:recipe_id>")
 def update_recipe(recipe_id):
-    authenticated_user, error = authenticate()
+    user_id, role, error = authenticate()
     if error:
         return error
-    error = check_recipe_owner(recipe_id, authenticated_user)
+    error = check_recipe_owner(recipe_id, user_id, role)
     if error:
         return error
 
@@ -228,10 +247,10 @@ def update_recipe(recipe_id):
 
 @app.delete("/recipes/<int:recipe_id>")
 def delete_recipe(recipe_id):
-    authenticated_user, error = authenticate()
+    user_id, role, error = authenticate()
     if error:
         return error
-    error = check_recipe_owner(recipe_id, authenticated_user)
+    error = check_recipe_owner(recipe_id, user_id, role)
     if error:
         return error
 
@@ -306,7 +325,7 @@ def login():
     # so this = comparison uses that collation.
     db = get_db()
     user = db.execute(
-        "SELECT id, username, email, password_hash FROM users WHERE username = ?",
+        "SELECT id, username, email, password_hash, role FROM users WHERE username = ?",
         (username,),
     ).fetchone()
 
@@ -319,7 +338,12 @@ def login():
     # Only reached after the password check succeeds.
     now = datetime.now(timezone.utc)
     token = jwt.encode(
-        {"sub": str(user["id"]), "iat": now, "exp": now + JWT_LIFETIME},
+        {
+            "sub": str(user["id"]),
+            "role": user["role"],  # from the database row, never from the request
+            "iat": now,
+            "exp": now + JWT_LIFETIME,
+        },
         JWT_SECRET,
         algorithm=JWT_ALGORITHM,
     )
