@@ -7,6 +7,7 @@ That is the point: you will add both, lesson by lesson, in Units 2 and 3.
 
 import os
 import sqlite3
+from functools import wraps
 from datetime import datetime, timedelta, timezone
 
 import jwt
@@ -58,6 +59,23 @@ def hello():
     return jsonify({"message": "Recipe Box API", "recipes": "/recipes"})
 
 
+def require_auth(view):
+    """Protect a route: verify the token once, then expose the identity on g.
+
+    Any token problem returns authenticate()'s 401 response (with its
+    WWW-Authenticate header) before the route body runs.
+    """
+    @wraps(view)
+    def wrapper(*args, **kwargs):
+        user_id, role, error = authenticate()
+        if error:
+            return error
+        g.user_id = user_id
+        g.role = role
+        return view(*args, **kwargs)
+    return wrapper
+
+
 def optional_user():
     """Reads allow anonymous callers: no header means (None, None, None).
     A header that is present must still be a valid token."""
@@ -95,34 +113,8 @@ def get_recipe(recipe_id):
 
 
 @app.post("/recipes")
+@require_auth
 def create_recipe():
-    # Require a Bearer token in the Authorization header.
-    auth_header = request.headers.get("Authorization", "")
-    scheme, _, token = auth_header.partition(" ")
-    token = token.strip()
-    if scheme.lower() != "bearer" or not token:
-        return (
-            jsonify(error="Missing or malformed Authorization header. Use: Bearer <token>"),
-            401,
-            {"WWW-Authenticate": "Bearer"},
-        )
-
-    # Verify the token before trusting any claim in it.
-    # algorithms= is a fixed allow-list, so a token can't pick its own (e.g. "none").
-    try:
-        claims = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
-    except jwt.ExpiredSignatureError:
-        # Must come first: ExpiredSignatureError is a subclass of InvalidTokenError.
-        return (
-            jsonify(error="Token expired; please authenticate again."),
-            401,
-            {"WWW-Authenticate": "Bearer"},
-        )
-    except jwt.InvalidTokenError:
-        return jsonify(error="Invalid token"), 401, {"WWW-Authenticate": "Bearer"}
-
-    authenticated_user = claims["sub"]
-
     data = request.get_json(silent=True)
     if not data or not data.get("title") or not data.get("ingredients"):
         return jsonify({"error": "title and ingredients are required"}), 400
@@ -136,7 +128,7 @@ def create_recipe():
                 data["ingredients"],
                 data.get("instructions", ""),
                 1 if data.get("is_public", True) else 0,
-                int(authenticated_user),  # from the verified token, never from request JSON
+                g.user_id,  # from the verified token, never from request JSON
             ),
         )
         db.commit()
@@ -145,10 +137,7 @@ def create_recipe():
     row = db.execute(
         "SELECT * FROM recipes WHERE id = ?", (cur.lastrowid,)
     ).fetchone()
-    result = recipe_to_dict(row)
-    # TEMPORARY (testing only): show which verified user made this request.
-    result["created_by"] = authenticated_user
-    return jsonify(result), 201
+    return jsonify(recipe_to_dict(row)), 201
 
 
 def authenticate():
@@ -207,11 +196,9 @@ def check_recipe_owner(recipe_id, user_id, role):
 
 
 @app.patch("/recipes/<int:recipe_id>")
+@require_auth
 def update_recipe(recipe_id):
-    user_id, role, error = authenticate()
-    if error:
-        return error
-    error = check_recipe_owner(recipe_id, user_id, role)
+    error = check_recipe_owner(recipe_id, g.user_id, g.role)
     if error:
         return error
 
@@ -246,11 +233,9 @@ def update_recipe(recipe_id):
 
 
 @app.delete("/recipes/<int:recipe_id>")
+@require_auth
 def delete_recipe(recipe_id):
-    user_id, role, error = authenticate()
-    if error:
-        return error
-    error = check_recipe_owner(recipe_id, user_id, role)
+    error = check_recipe_owner(recipe_id, g.user_id, g.role)
     if error:
         return error
 
